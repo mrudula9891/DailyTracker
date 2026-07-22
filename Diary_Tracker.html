@@ -1,0 +1,415 @@
+<div id="app-root"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<style>
+  :root{
+    --bg:#f6f7fb; --card:#ffffff; --ink:#1f2430; --muted:#6b7280;
+    --accent:#4472C4; --accent-dark:#2f57a0; --line:#e6e8ee; --good:#1f9d55; --warn:#c0392b;
+  }
+  *{box-sizing:border-box;}
+  body, #app-root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;color:var(--ink);}
+  .wrap{max-width:720px;margin:0 auto;padding:6px;}
+  h1{font-size:1.25rem;margin:4px 0 2px;}
+  .sub{color:var(--muted);font-size:0.85rem;margin-bottom:14px;}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px;box-shadow:0 1px 2px rgba(0,0,0,0.03);}
+  .upload-box{border:2px dashed #b9c6e6;border-radius:14px;padding:22px 14px;text-align:center;background:#f4f7fd;cursor:pointer;transition:background .15s;}
+  .upload-box:hover{background:#eaf0fb;}
+  .upload-box input{display:none;}
+  .upload-icon{font-size:2rem;}
+  .btn{display:inline-block;background:var(--accent);color:#fff;border:none;border-radius:10px;padding:10px 16px;font-size:0.95rem;font-weight:600;cursor:pointer;}
+  .btn:active{background:var(--accent-dark);}
+  .btn.secondary{background:#eef1f7;color:var(--ink);}
+  .btn.danger{background:#fdecea;color:var(--warn);}
+  .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;}
+  .status{font-size:0.85rem;margin-top:10px;color:var(--muted);min-height:18px;}
+  .status.err{color:var(--warn);}
+  .status.ok{color:var(--good);}
+  table{width:100%;border-collapse:collapse;font-size:0.82rem;}
+  th,td{border:1px solid var(--line);padding:6px 7px;text-align:left;vertical-align:top;}
+  th{background:#eef1f9;position:sticky;top:0;}
+  .subject-header{background:var(--accent);color:#fff;font-weight:700;padding:8px 10px;border-radius:8px 8px 0 0;font-size:0.95rem;}
+  .subject-block{margin-bottom:14px;border-radius:8px;overflow:hidden;border:1px solid var(--line);}
+  .subject-block table{border:none;}
+  .subject-block th, .subject-block td{border-color:#eef0f5;}
+  .table-scroll{overflow-x:auto;}
+  .pill{display:inline-block;background:#eef1f9;border-radius:999px;padding:2px 9px;font-size:0.72rem;color:var(--accent-dark);margin-left:6px;}
+  .empty{color:var(--muted);text-align:center;padding:30px 10px;font-size:0.9rem;}
+  .tab-bar{display:flex;gap:6px;margin-bottom:12px;}
+  .tab{flex:1;text-align:center;padding:9px 4px;border-radius:10px;background:#eef1f7;font-size:0.85rem;font-weight:600;cursor:pointer;color:var(--muted);}
+  .tab.active{background:var(--accent);color:#fff;}
+  .filename-list{font-size:0.78rem;color:var(--muted);margin-top:6px;}
+  .notice-item{border-bottom:1px solid var(--line);padding:8px 0;font-size:0.85rem;}
+  .notice-item:last-child{border-bottom:none;}
+  .notice-date{font-weight:700;color:var(--accent-dark);margin-right:6px;}
+  .footer-note{font-size:0.72rem;color:var(--muted);text-align:center;margin-top:18px;line-height:1.5;}
+</style>
+<script>
+(function(){
+  pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+
+  const root = document.getElementById('app-root');
+  const STORAGE_KEY = 'diary_entries_v1';
+  let entries = {}; // date -> { grade, subjects: [{subject, topic, subTopic, cw, reinforcement, submission}], notice, words }
+  let activeTab = 'upload';
+
+  function monthMap(){
+    return {jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,oct:9,nov:10,dec:11};
+  }
+  function parseDiaryDate(str){
+    // expects DD-Mon-YY
+    const m = str.match(/(\d{1,2})-([A-Za-z]{3})-(\d{2,4})/);
+    if(!m) return null;
+    const mm = monthMap()[m[2].toLowerCase()];
+    if(mm===undefined) return null;
+    let yr = parseInt(m[3],10);
+    if(yr < 100) yr += 2000;
+    return new Date(yr, mm, parseInt(m[1],10));
+  }
+  function fmtDate(str){
+    return str; // keep as-is, already DD-Mon-YY
+  }
+
+  async function loadEntries(){
+    try{
+      const res = await window.storage.get(STORAGE_KEY, false);
+      if(res && res.value) entries = JSON.parse(res.value);
+    }catch(e){ entries = {}; }
+  }
+  async function saveEntries(){
+    try{
+      await window.storage.set(STORAGE_KEY, JSON.stringify(entries), false);
+    }catch(e){ console.error('save failed', e); }
+  }
+
+  async function extractTextFromPdf(file){
+    const buf = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({data: buf}).promise;
+    let full = '';
+    for(let i=1;i<=pdf.numPages;i++){
+      const page = await pdf.getPage(i);
+      const content = await page.getTextContent();
+      const strs = content.items.map(it => it.str);
+      full += strs.join(' ') + '\n';
+    }
+    return full;
+  }
+
+  function cleanField(s){
+    if(!s) return 'NIL';
+    s = s.replace(/\s+/g,' ').trim();
+    // strip trailing pollution from adjacent notice/footer text that can bleed in
+    s = s.split(/Dear Parent|Words of the Day|Additional\s*$/i)[0].trim();
+    if(s.length > 200) s = s.slice(0,200).trim();
+    return s.length ? s : 'NIL';
+  }
+
+  // Matches each "Subject ... Topic ... Sub Topic ... CW ... Reinforcement ... Submission date ..."
+  // record directly, stopping at the next "Subject " token (or end). This avoids breaking on the
+  // word "Subject" when it appears inside ordinary text (e.g. "Agreement of the Verb with the Subject").
+  const RECORD_RE = /Subject\s+(.*?)\s*Topic\s+(.*?)\s*Sub Topic\s+(.*?)\s*CW\s+(.*?)\s*Reinforcement\s+(.*?)\s*Submission date\s+(.*?)(?=Subject\s|$)/gs;
+
+  function parseDiaryText(text){
+    const dateMatch = text.match(/Date\s*:?\s*(\d{1,2}-[A-Za-z]{3}-\d{2,4})/);
+    const gradeMatch = text.match(/Grade-?\s*(\d+)/);
+    if(!dateMatch) return null;
+    const date = dateMatch[1];
+    const grade = gradeMatch ? gradeMatch[1] : '';
+
+    const subjects = [];
+    let m;
+    RECORD_RE.lastIndex = 0;
+    while((m = RECORD_RE.exec(text)) !== null){
+      subjects.push({
+        subject: cleanField(m[1]),
+        topic: cleanField(m[2]),
+        subTopic: cleanField(m[3]),
+        cw: cleanField(m[4]),
+        reinforcement: cleanField(m[5]),
+        submission: cleanField(m[6])
+      });
+      if(m.index === RECORD_RE.lastIndex) RECORD_RE.lastIndex++; // safety against zero-width loops
+    }
+
+    // notice text: after "Additional information" / "Additional Information" label
+    let noticeText = '';
+    const aIdx = text.search(/Additional\s*[Ii]nformation/);
+    if(aIdx > -1){
+      noticeText = text.substring(aIdx).replace(/Additional\s*[Ii]nformation/,'').trim();
+      const cut = noticeText.search(/Words of the Day/i);
+      if(cut > -1) noticeText = noticeText.slice(0,cut);
+      noticeText = noticeText.replace(/\s+/g,' ').trim().slice(0,500);
+    }
+
+    // words of the day: text after the label, trimmed to a single line
+    let wordsText = '';
+    const wIdx = text.search(/Words of the Day/i);
+    if(wIdx > -1){
+      wordsText = text.slice(wIdx).replace(/Words of the Day/i,'').trim();
+      wordsText = wordsText.split('\n')[0].replace(/\s+/g,' ').trim().slice(0,300);
+    }
+
+    return {date, grade, subjects, notice: noticeText, words: wordsText};
+  }
+
+  function dedupeKey(date, subjectName){
+    return date + '||' + subjectName.toLowerCase();
+  }
+
+  function mergeEntry(parsed){
+    if(!parsed) return false;
+    entries[parsed.date] = parsed;
+    return true;
+  }
+
+  function allSubjects(){
+    const set = new Set();
+    Object.values(entries).forEach(e => e.subjects.forEach(s => set.add(s.subject)));
+    return Array.from(set).sort();
+  }
+
+  function sortedDates(){
+    return Object.keys(entries).sort((a,b) => {
+      const da = parseDiaryDate(a), db = parseDiaryDate(b);
+      return (da&&db) ? da-db : a.localeCompare(b);
+    });
+  }
+
+  function render(){
+    root.innerHTML = '';
+    const wrap = document.createElement('div');
+    wrap.className = 'wrap';
+
+    const title = document.createElement('h1');
+    title.textContent = '📒 School Diary Tracker';
+    const sub = document.createElement('div');
+    sub.className = 'sub';
+    sub.textContent = "Upload each day's diary PDF — it gets added to your running subject-wise summary.";
+    wrap.appendChild(title);
+    wrap.appendChild(sub);
+
+    const tabBar = document.createElement('div');
+    tabBar.className = 'tab-bar';
+    [['upload','Upload'],['summary','Summary'],['notices','Notices']].forEach(([key,label])=>{
+      const t = document.createElement('div');
+      t.className = 'tab' + (activeTab===key ? ' active':'');
+      t.textContent = label;
+      t.onclick = () => { activeTab = key; render(); };
+      tabBar.appendChild(t);
+    });
+    wrap.appendChild(tabBar);
+
+    if(activeTab === 'upload') wrap.appendChild(renderUploadCard());
+    if(activeTab === 'summary') wrap.appendChild(renderSummary());
+    if(activeTab === 'notices') wrap.appendChild(renderNotices());
+
+    const footer = document.createElement('div');
+    footer.className = 'footer-note';
+    footer.textContent = "Data is stored privately on this device/artifact session. Re-uploading a date overwrites that day's entry.";
+    wrap.appendChild(footer);
+
+    root.appendChild(wrap);
+  }
+
+  function renderUploadCard(){
+    const card = document.createElement('div');
+    card.className = 'card';
+
+    const box = document.createElement('label');
+    box.className = 'upload-box';
+    box.innerHTML = '<div class="upload-icon">📤</div><div style="margin-top:6px;font-weight:600;">Tap to upload diary PDF(s)</div><div style="font-size:0.78rem;color:var(--muted);margin-top:4px;">You can select multiple files at once</div>';
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'application/pdf';
+    input.multiple = true;
+    box.appendChild(input);
+    card.appendChild(box);
+
+    const status = document.createElement('div');
+    status.className = 'status';
+    card.appendChild(status);
+
+    const fnames = document.createElement('div');
+    fnames.className = 'filename-list';
+    card.appendChild(fnames);
+
+    input.onchange = async () => {
+      const files = Array.from(input.files || []);
+      if(!files.length) return;
+      status.className = 'status';
+      status.textContent = 'Reading ' + files.length + ' file(s)...';
+      fnames.textContent = '';
+      let okCount = 0, failNames = [];
+      for(const f of files){
+        try{
+          const text = await extractTextFromPdf(f);
+          const parsed = parseDiaryText(text);
+          if(parsed && parsed.date && parsed.subjects.length){
+            mergeEntry(parsed);
+            okCount++;
+          } else {
+            failNames.push(f.name);
+          }
+        }catch(e){
+          console.error(e);
+          failNames.push(f.name);
+        }
+      }
+      await saveEntries();
+      if(okCount){
+        status.className = 'status ok';
+        status.textContent = '✓ Added/updated ' + okCount + ' day(s) to the summary.';
+      }
+      if(failNames.length){
+        status.className = 'status err';
+        status.textContent += (okCount? ' ':'') + '⚠ Could not read: ' + failNames.join(', ');
+      }
+      input.value = '';
+    };
+
+    const row = document.createElement('div');
+    row.className = 'row';
+    const viewBtn = document.createElement('button');
+    viewBtn.className = 'btn';
+    viewBtn.textContent = 'View Summary →';
+    viewBtn.onclick = () => { activeTab = 'summary'; render(); };
+    row.appendChild(viewBtn);
+
+    const exportBtn = document.createElement('button');
+    exportBtn.className = 'btn secondary';
+    exportBtn.textContent = 'Export CSV';
+    exportBtn.onclick = exportCsv;
+    row.appendChild(exportBtn);
+
+    const resetBtn = document.createElement('button');
+    resetBtn.className = 'btn danger';
+    resetBtn.textContent = 'Clear all data';
+    resetBtn.onclick = async () => {
+      if(confirm('Delete all saved diary entries? This cannot be undone.')){
+        entries = {};
+        await saveEntries();
+        render();
+      }
+    };
+    row.appendChild(resetBtn);
+
+    card.appendChild(row);
+
+    const count = Object.keys(entries).length;
+    const info = document.createElement('div');
+    info.style.marginTop = '10px';
+    info.innerHTML = count
+      ? ('<span class="pill">' + count + ' day(s) saved</span> <span class="pill">' + allSubjects().length + ' subjects</span>')
+      : '<span style="color:var(--muted);font-size:0.85rem;">No entries saved yet.</span>';
+    card.appendChild(info);
+
+    return card;
+  }
+
+  function renderSummary(){
+    const wrap = document.createElement('div');
+    if(!Object.keys(entries).length){
+      const card = document.createElement('div');
+      card.className = 'card empty';
+      card.textContent = 'No data yet — upload a diary PDF to get started.';
+      wrap.appendChild(card);
+      return wrap;
+    }
+    const dates = sortedDates();
+    const subjects = allSubjects();
+
+    const datesWithWords = dates.filter(d => entries[d].words);
+    if(datesWithWords.length){
+      const block = document.createElement('div');
+      block.className = 'subject-block';
+      const header = document.createElement('div');
+      header.className = 'subject-header';
+      header.textContent = 'Words of the Day';
+      block.appendChild(header);
+      const scroll = document.createElement('div');
+      scroll.className = 'table-scroll';
+      const table = document.createElement('table');
+      table.innerHTML = '<tr><th>Date</th><th>Words</th></tr>';
+      datesWithWords.forEach(d => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td>'+d+'</td><td>'+entries[d].words+'</td>';
+        table.appendChild(tr);
+      });
+      scroll.appendChild(table);
+      block.appendChild(scroll);
+      wrap.appendChild(block);
+    }
+
+    subjects.forEach(subj => {
+      const block = document.createElement('div');
+      block.className = 'subject-block';
+      const header = document.createElement('div');
+      header.className = 'subject-header';
+      header.textContent = subj;
+      block.appendChild(header);
+
+      const scroll = document.createElement('div');
+      scroll.className = 'table-scroll';
+      const table = document.createElement('table');
+      table.innerHTML = '<tr><th>Date</th><th>Topic</th><th>Sub Topic</th><th>CW</th><th>Reinforcement</th><th>Submission</th></tr>';
+      dates.forEach(d => {
+        entries[d].subjects.filter(s => s.subject === subj).forEach(s => {
+          const tr = document.createElement('tr');
+          tr.innerHTML = '<td>'+d+'</td><td>'+s.topic+'</td><td>'+s.subTopic+'</td><td>'+s.cw+'</td><td>'+s.reinforcement+'</td><td>'+s.submission+'</td>';
+          table.appendChild(tr);
+        });
+      });
+      scroll.appendChild(table);
+      block.appendChild(scroll);
+      wrap.appendChild(block);
+    });
+    return wrap;
+  }
+
+  function renderNotices(){
+    const card = document.createElement('div');
+    card.className = 'card';
+    const dates = sortedDates();
+    const withNotice = dates.filter(d => entries[d].notice);
+    if(!withNotice.length){
+      card.className = 'card empty';
+      card.textContent = 'No notices captured yet.';
+      return card;
+    }
+    withNotice.slice().reverse().forEach(d => {
+      const e = entries[d];
+      const item = document.createElement('div');
+      item.className = 'notice-item';
+      item.innerHTML = '<span class="notice-date">'+d+'</span><div style="margin-top:4px;">'+e.notice+'</div>';
+      card.appendChild(item);
+    });
+    return card;
+  }
+
+  function exportCsv(){
+    const dates = sortedDates();
+    let rows = [['Subject','Date','Topic','Sub Topic','CW','Reinforcement','Submission Date']];
+    const subjects = allSubjects();
+    subjects.forEach(subj => {
+      dates.forEach(d => {
+        entries[d].subjects.filter(s => s.subject === subj).forEach(s => {
+          rows.push([subj, d, s.topic, s.subTopic, s.cw, s.reinforcement, s.submission]);
+        });
+      });
+    });
+    dates.filter(d => entries[d].words).forEach(d => {
+      rows.push(['Words of the Day', d, entries[d].words, '', '', '', '']);
+    });
+    const csv = rows.map(r => r.map(c => '"' + String(c).replace(/"/g,'""') + '"').join(',')).join('\n');
+    const blob = new Blob([csv], {type:'text/csv'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'diary_summary.csv';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  (async function init(){
+    await loadEntries();
+    render();
+  })();
+})();
+</script>
